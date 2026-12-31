@@ -1,0 +1,56 @@
+'use strict';
+const assert=require('node:assert/strict');
+const path=require('node:path');
+const os=require('node:os');
+const fs=require('node:fs');
+const http=require('node:http');
+let playwright;try{playwright=require('playwright');}catch{playwright=require(path.join(os.tmpdir(),'tomato-lens-browser-test','node_modules','playwright'));}const {chromium}=playwright;
+(async()=>{
+const dir=__dirname;
+const profile=fs.mkdtempSync(path.join(os.tmpdir(),'tomato-lens-profile-'));
+const server=http.createServer((req,res)=>{res.setHeader('Content-Type','text/html; charset=utf-8');res.end('<!doctype html><html><head><title>Tomato Lens Test</title></head><body style="padding:60px;font:22px Arial"><h1>Movie and TV listings</h1><p><a href="/movie/interstellar" title="Interstellar (2014)">Interstellar (2014)</a></p><p><a href="/movie/dune">Dune</a></p><p><a href="/tv/stranger-things">Stranger Things (2016)</a></p><p><a href="/listing/123">Dune (2021) [1080p] [WEBRip] [5.1]</a></p><p id="manual">The Office (2005)</p></body></html>');});
+await new Promise(r=>server.listen(0,'127.0.0.1',r));
+let context;
+try{
+context=await chromium.launchPersistentContext(profile,{channel:'chromium',headless:true,args:['--disable-extensions-except='+dir,'--load-extension='+dir],viewport:{width:1280,height:850}});
+let worker=context.serviceWorkers()[0];if(!worker)worker=await context.waitForEvent('serviceworker',{timeout:15000});
+console.log('PASS extension service worker:',worker.url());
+const page=context.pages()[0]||await context.newPage();
+page.on('pageerror',e=>console.log('PAGE ERROR:',e.message));
+await page.goto('http://127.0.0.1:'+server.address().port+'/');
+await page.waitForTimeout(1000);
+const visible=()=>page.evaluate(()=>Array.from(document.querySelectorAll('html > div')).some(e=>e.getAttribute('style')?.includes('2147483647')));
+await page.getByText('Interstellar (2014)',{exact:true}).hover();
+await page.waitForFunction(()=>Array.from(document.querySelectorAll('html > div')).some(e=>e.getAttribute('style')?.includes('2147483647')),null,{timeout:30000});
+assert.ok(await visible());
+await page.waitForTimeout(1200);
+await page.screenshot({path:path.join(dir,'tooltip-preview.png')});
+console.log('PASS automatic tooltip host and screenshot');
+const cdp=await context.newCDPSession(page);
+async function compactText(rect=false){const {root}=await cdp.send('DOM.getDocument',{depth:-1,pierce:true});function find(n){if(n.attributes?.some((v,i)=>v==='class'&&n.attributes[i+1]==='card compact'))return n;for(const child of [...(n.children||[]),...(n.shadowRoots||[])]){const result=find(child);if(result)return result;}}const n=find(root);if(!n)return '';const {object}=await cdp.send('DOM.resolveNode',{nodeId:n.nodeId});const {result}=await cdp.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:rect?'function(){const r=this.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}}':'function(){return getComputedStyle(this).display!=="none"?this.innerText:""}',returnByValue:true});return result.value||'';}
+let compact=await compactText();assert.match(compact,/PG-13/);assert.match(compact,/73%/);assert.ok(!compact.includes('Audience'));console.log('PASS compact tooltip:',compact.replace(/\s+/g,' '));
+assert.equal(await page.getByText('Interstellar (2014)',{exact:true}).getAttribute('title'),'');console.log('PASS native title tooltip suppressed');
+const point=await compactText(true);
+const anchorRect=await page.getByText('Interstellar (2014)',{exact:true}).boundingBox();assert.ok(point.y<anchorRect.y);console.log('PASS tooltip positioned above hovered title');
+assert.ok(point.x>0&&point.y>0);
+const overlayResult=await page.evaluate(({x,y})=>{const host=Array.from(document.querySelectorAll('html > div')).find(e=>e.style.zIndex==='2147483647');const competitor=document.createElement('div');competitor.id='competing-tooltip';competitor.style.cssText=`position:fixed;left:${x-25}px;top:${y-15}px;width:50px;height:30px;background:red;z-index:2147483647`;document.documentElement.append(competitor);return {topLayer:host.matches(':popover-open'),above:document.elementFromPoint(x,y)===host};},point);
+assert.equal(overlayResult.topLayer,true);assert.equal(overlayResult.above,true);console.log('PASS priority above maximum z-index overlay');
+await page.evaluate(()=>{const e=document.getElementById('competing-tooltip');e.setAttribute('popover','manual');e.setAttribute('role','tooltip');e.style.margin='0';e.showPopover();});
+await page.waitForTimeout(350);
+assert.ok(await page.evaluate(({x,y})=>document.elementFromPoint(x,y)?.style.zIndex==='2147483647'&&document.elementFromPoint(x,y)?.id!=='competing-tooltip',point));console.log('PASS priority restored above competing native popover');
+await page.evaluate(()=>document.getElementById('competing-tooltip').remove());
+await page.screenshot({path:path.join(dir,'priority-preview.png')});
+await page.mouse.move(1100,700);await page.waitForTimeout(500);
+assert.equal(await page.getByText('Interstellar (2014)',{exact:true}).getAttribute('title'),'Interstellar (2014)');console.log('PASS original native tooltip restored after hover');
+await page.getByText('Dune (2021) [1080p] [WEBRip] [5.1]',{exact:true}).hover();
+const deadline=Date.now()+25000;let duneText='';while(Date.now()<deadline){duneText=await compactText();if(duneText.includes('83%'))break;await page.waitForTimeout(300);}assert.match(duneText,/83%/);assert.match(duneText,/PG-13/);console.log('PASS plain hover on bracketed listing:',duneText.replace(/\s+/g,' '));await page.screenshot({path:path.join(dir,'compact-preview.png')});
+const results=await worker.evaluate(async()=>{const lookup=q=>chrome.runtime.sendMessage({action:'rtLookup',query:q});return typeof lookup;});
+assert.equal(results,'function');
+const detail=await worker.evaluate(async()=>lookup({query:'Interstellar (2014)'}));
+assert.equal(detail.kind,'detail');assert.ok(detail.data.critics!==null);assert.ok(detail.data.audience!==null);console.log('PASS live background lookup',detail.data.title,detail.data.critics,detail.data.audience);
+const ambiguous=await worker.evaluate(async()=>lookup({query:'Dune'}));assert.equal(ambiguous.kind,'choices');console.log('PASS ambiguous titles',ambiguous.items.map(x=>x.title+' '+x.year));
+const tv=await worker.evaluate(async()=>lookup({query:'Stranger Things (2016)'}));assert.equal(tv.kind,'detail');assert.equal(tv.data.type,'TV');console.log('PASS TV lookup',tv.data.title,tv.data.age);
+const popup=await context.newPage();await popup.goto(worker.url().replace(/background\.js$/,'popup.html'));await popup.locator('#auto').waitFor();assert.ok(await popup.locator('#auto').isChecked());console.log('PASS settings popup');await popup.screenshot({path:path.join(dir,'popup-preview.png')});
+console.log('ALL BROWSER CHECKS PASSED');
+}finally{if(context)await context.close();server.close();fs.rmSync(profile,{recursive:true,force:true});}
+})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Tomato Lens",
+  "version": "0.3.1",
+  "description": "Discover movie and TV ratings, genres, age classifications and more without leaving the page.",
+  "permissions": ["storage", "contextMenus", "activeTab", "scripting"],
+  "host_permissions": ["https://www.rottentomatoes.com/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_title": "Tomato Lens", "default_popup": "popup.html"},
+  "content_scripts": [{"matches": ["http://*/*", "https://*/*"], "js": ["title-cleaner.js", "content.js"], "run_at": "document_idle"}]
+}
